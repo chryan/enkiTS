@@ -423,7 +423,7 @@ namespace enki
         // Montage patch: steal groups. A thread only takes task set partitions from the pipes of
         // threads in its own group, and adding a task set only wakes threads of the adding thread's
         // group. All threads start in group 0, which is the unpatched behaviour.
-        static constexpr uint32_t  gc_MaxStealGroups = 4;
+        static constexpr uint32_t  gc_MaxStealGroups = 16;
         ENKITS_API void            SetThreadStealGroup( uint32_t threadNum_, uint32_t group_ );
         ENKITS_API uint32_t        GetThreadStealGroup( uint32_t threadNum_ ) const;
 

@@ -755,14 +755,18 @@ void TaskScheduler::WaitForTaskCompletion( const ICompletable* pCompletable_, ui
     pCompletable_->m_WaitingForTaskCount.fetch_sub( 1, std::memory_order_acq_rel );
 }
 
-void TaskScheduler::WakeThreadsForNewTasks()
+void TaskScheduler::WakeThreadsForNewTasks( int32_t maxToWake_ )
 {
     int32_t waiting = m_NumThreadsWaitingForNewTasks.load( std::memory_order_relaxed );
-    while( waiting > 0 && !m_NumThreadsWaitingForNewTasks.compare_exchange_weak(waiting, 0, std::memory_order_release, std::memory_order_relaxed ) ) {}
-
-    if( waiting > 0 )
+    int32_t toWake = std::min( waiting, maxToWake_ );
+    while( toWake > 0 && !m_NumThreadsWaitingForNewTasks.compare_exchange_weak(waiting, waiting - toWake, std::memory_order_release, std::memory_order_relaxed ) )
     {
-        SemaphoreSignal( *m_pNewTaskSemaphore, waiting );
+        toWake = std::min( waiting, maxToWake_ );
+    }
+
+    if( toWake > 0 )
+    {
+        SemaphoreSignal( *m_pNewTaskSemaphore, toWake );
     }
 
     // We also wake tasks waiting for completion as they can run tasks
@@ -851,7 +855,7 @@ void TaskScheduler::SplitAndAddTask( uint32_t threadNum_, SubTaskSet subTask_, u
     }
 
     // WakeThreadsForNewTasks also calls WakeThreadsForTaskCompletion() so do not need to do so above
-    WakeThreadsForNewTasks();
+    WakeThreadsForNewTasks( numAdded );
 }
 
 TaskSchedulerConfig TaskScheduler::GetConfig() const

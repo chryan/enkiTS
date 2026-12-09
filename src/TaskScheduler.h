@@ -447,7 +447,7 @@ namespace enki
         void        StartThreads();
         void        StopThreads( bool bWait_ );
         void        SplitAndAddTask( uint32_t threadNum_, SubTaskSet subTask_, uint32_t rangeToSplit_ );
-        void        WakeThreadsForNewTasks();
+        void        WakeThreadsForNewTasks( int32_t maxToWake_ = INT32_MAX );
         void        WakeThreadsForTaskCompletion();
         bool        WakeSuspendedThreadsWithPinnedTasks( uint32_t threadNum_ );
         void        InitDependencies( ICompletable* pCompletable_  );

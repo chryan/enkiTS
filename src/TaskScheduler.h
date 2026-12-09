@@ -420,6 +420,13 @@ namespace enki
         //      ++externalThreadNum ) { // do something with externalThreadNum }
         inline static constexpr uint32_t  GetNumFirstExternalTaskThread() { return 1; }
 
+        // Montage patch: steal groups. A thread only takes task set partitions from the pipes of
+        // threads in its own group, and adding a task set only wakes threads of the adding thread's
+        // group. All threads start in group 0, which is the unpatched behaviour.
+        static constexpr uint32_t  gc_MaxStealGroups = 4;
+        ENKITS_API void            SetThreadStealGroup( uint32_t threadNum_, uint32_t group_ );
+        ENKITS_API uint32_t        GetThreadStealGroup( uint32_t threadNum_ ) const;
+
         // ------------- Start DEPRECATED Functions -------------
         // DEPRECATED: use GetIsShutdownRequested() instead of GetIsRunning() in external code
         // while( GetIsRunning() ) {} can be used in tasks which loop, to check if enkiTS has been shutdown.
@@ -447,7 +454,8 @@ namespace enki
         void        StartThreads();
         void        StopThreads( bool bWait_ );
         void        SplitAndAddTask( uint32_t threadNum_, SubTaskSet subTask_, uint32_t rangeToSplit_ );
-        void        WakeThreadsForNewTasks( int32_t maxToWake_ = INT32_MAX );
+        void        WakeThreadsForNewTasks( int32_t maxToWake_ = INT32_MAX, uint32_t group_ = UINT32_MAX );
+        bool        IsInStealGroupOf( uint32_t threadNum_, uint32_t otherThreadNum_ ) const;
         void        WakeThreadsForTaskCompletion();
         bool        WakeSuspendedThreadsWithPinnedTasks( uint32_t threadNum_ );
         void        InitDependencies( ICompletable* pCompletable_  );
@@ -480,6 +488,8 @@ namespace enki
         std::atomic<int32_t>   m_NumThreadsWaitingForTaskCompletion;
         uint32_t               m_NumPartitions;
         semaphoreid_t*         m_pNewTaskSemaphore;
+        semaphoreid_t*         m_pGroupNewTaskSemaphore[ gc_MaxStealGroups ];
+        std::atomic<int32_t>   m_GroupThreadsWaitingForNewTasks[ gc_MaxStealGroups ];
         semaphoreid_t*         m_pTaskCompleteSemaphore;
         uint32_t               m_NumInitialPartitions;
         bool                   m_bHaveThreads;

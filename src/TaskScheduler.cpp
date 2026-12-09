@@ -135,7 +135,8 @@ namespace enki
         semaphoreid_t*           pWaitNewPinnedTaskSemaphore = nullptr;
         std::atomic<ThreadState> threadState = { ENKI_THREAD_STATE_NONE };
         uint32_t                 rndSeed = 0;
-        char prevent_false_Share[ enki::gc_CacheLineSize - sizeof(std::atomic<ThreadState>) - sizeof(semaphoreid_t*) - sizeof( uint32_t ) ]; // required to prevent alignment padding warning
+        std::atomic<uint32_t>    stealGroup = { 0 };
+        char prevent_false_Share[ enki::gc_CacheLineSize - sizeof(std::atomic<ThreadState>) - sizeof(semaphoreid_t*) - sizeof( uint32_t ) - sizeof( std::atomic<uint32_t> ) ]; // required to prevent alignment padding warning
     };
     constexpr size_t SIZEOFTHREADDATASTORE = sizeof( ThreadDataStore ); // for easier inspection
     static_assert( SIZEOFTHREADDATASTORE == enki::gc_CacheLineSize, "ThreadDataStore may exhibit false sharing" );
@@ -335,6 +336,11 @@ void TaskScheduler::StartThreads()
 
     m_pNewTaskSemaphore      = SemaphoreNew();
     m_pTaskCompleteSemaphore = SemaphoreNew();
+    for( uint32_t group = 0; group < gc_MaxStealGroups; ++group )
+    {
+        m_pGroupNewTaskSemaphore[ group ] = group ? SemaphoreNew() : m_pNewTaskSemaphore;
+        m_GroupThreadsWaitingForNewTasks[ group ] = 0;
+    }
 
     // we create one less thread than m_NumThreads as the main thread counts as one
     m_pThreadDataStore   = NewArray<ThreadDataStore>( m_NumThreads, ENKI_FILE_AND_LINE );
@@ -490,6 +496,15 @@ void TaskScheduler::StopThreads( bool bWait_ )
         m_pThreadDataStore = 0;
         m_pThreads = 0;
 
+        for( uint32_t group = 1; group < gc_MaxStealGroups; ++group )
+        {
+            SemaphoreDelete( m_pGroupNewTaskSemaphore[ group ] );
+        }
+        for( uint32_t group = 0; group < gc_MaxStealGroups; ++group )
+        {
+            m_pGroupNewTaskSemaphore[ group ] = 0;
+            m_GroupThreadsWaitingForNewTasks[ group ] = 0;
+        }
         SemaphoreDelete( m_pNewTaskSemaphore );
         m_pNewTaskSemaphore = 0;
         SemaphoreDelete( m_pTaskCompleteSemaphore );
@@ -563,7 +578,10 @@ bool TaskScheduler::TryRunTask( uint32_t threadNum_, uint32_t priority_, uint32_
     uint32_t checkCount = 0;
     if( !bHaveTask )
     {
-        bHaveTask = m_pPipesPerThread[ priority_ ][ threadToCheck ].ReaderTryReadBack( &subTask );
+        if( IsInStealGroupOf( threadNum_, threadToCheck ) )
+        {
+            bHaveTask = m_pPipesPerThread[ priority_ ][ threadToCheck ].ReaderTryReadBack( &subTask );
+        }
         if( !bHaveTask )
         {
             // To prevent many threads checking the same task pipe for work we pseudorandomly distribute
@@ -574,7 +592,7 @@ bool TaskScheduler::TryRunTask( uint32_t threadNum_, uint32_t priority_, uint32_
             while( !bHaveTask && checkCount < m_NumThreads )
             {
                 threadToCheck = ( threadToCheckOffset + checkCount ) % m_NumThreads;
-                if( threadToCheck != threadNum_ && threadToCheckOffset != threadToCheckStart )
+                if( threadToCheck != threadNum_ && threadToCheckOffset != threadToCheckStart && IsInStealGroupOf( threadNum_, threadToCheck ) )
                 {
                     bHaveTask = m_pPipesPerThread[ priority_ ][ threadToCheck ].ReaderTryReadBack( &subTask );
                 }
@@ -671,7 +689,7 @@ bool TaskScheduler::HaveTasks(  uint32_t threadNum_ )
     {
         for( uint32_t thread = 0; thread < m_NumThreads; ++thread )
         {
-            if( !m_pPipesPerThread[ priority ][ thread ].IsPipeEmpty() )
+            if( IsInStealGroupOf( threadNum_, thread ) && !m_pPipesPerThread[ priority ][ thread ].IsPipeEmpty() )
             {
                 return true;
             }
@@ -699,18 +717,20 @@ void TaskScheduler::WaitForNewTasks( uint32_t threadNum_ )
     // to prevent a task being added after a check, then the thread waiting.
     // This will occasionally result in threads being mistakenly awoken,
     // but they will then go back to sleep.
-    m_NumThreadsWaitingForNewTasks.fetch_add( 1, std::memory_order_acquire );
+    uint32_t group = m_pThreadDataStore[threadNum_].stealGroup.load( std::memory_order_acquire );
+    std::atomic<int32_t>& numWaiting = group ? m_GroupThreadsWaitingForNewTasks[ group ] : m_NumThreadsWaitingForNewTasks;
+    numWaiting.fetch_add( 1, std::memory_order_acquire );
     ThreadState prevThreadState = m_pThreadDataStore[threadNum_].threadState.load( std::memory_order_relaxed );
     m_pThreadDataStore[threadNum_].threadState.store( ENKI_THREAD_STATE_WAIT_NEW_TASKS, std::memory_order_seq_cst );
 
     if( HaveTasks( threadNum_ ) )
     {
-        m_NumThreadsWaitingForNewTasks.fetch_sub( 1, std::memory_order_release );
+        numWaiting.fetch_sub( 1, std::memory_order_release );
     }
     else
     {
         SafeCallback( m_Config.profilerCallbacks.waitForNewTaskSuspendStart, threadNum_ );
-        SemaphoreWait( *m_pNewTaskSemaphore );
+        SemaphoreWait( *m_pGroupNewTaskSemaphore[ group ] );
         SafeCallback( m_Config.profilerCallbacks.waitForNewTaskSuspendStop, threadNum_ );
     }
 
@@ -755,18 +775,26 @@ void TaskScheduler::WaitForTaskCompletion( const ICompletable* pCompletable_, ui
     pCompletable_->m_WaitingForTaskCount.fetch_sub( 1, std::memory_order_acq_rel );
 }
 
-void TaskScheduler::WakeThreadsForNewTasks( int32_t maxToWake_ )
+void TaskScheduler::WakeThreadsForNewTasks( int32_t maxToWake_, uint32_t group_ )
 {
-    int32_t waiting = m_NumThreadsWaitingForNewTasks.load( std::memory_order_relaxed );
-    int32_t toWake = std::min( waiting, maxToWake_ );
-    while( toWake > 0 && !m_NumThreadsWaitingForNewTasks.compare_exchange_weak(waiting, waiting - toWake, std::memory_order_release, std::memory_order_relaxed ) )
+    for( uint32_t group = 0; group < gc_MaxStealGroups; ++group )
     {
-        toWake = std::min( waiting, maxToWake_ );
-    }
+        if( group_ != UINT32_MAX && group != group_ )
+        {
+            continue;
+        }
+        std::atomic<int32_t>& numWaiting = group ? m_GroupThreadsWaitingForNewTasks[ group ] : m_NumThreadsWaitingForNewTasks;
+        int32_t waiting = numWaiting.load( std::memory_order_relaxed );
+        int32_t toWake = std::min( waiting, maxToWake_ );
+        while( toWake > 0 && !numWaiting.compare_exchange_weak(waiting, waiting - toWake, std::memory_order_release, std::memory_order_relaxed ) )
+        {
+            toWake = std::min( waiting, maxToWake_ );
+        }
 
-    if( toWake > 0 )
-    {
-        SemaphoreSignal( *m_pNewTaskSemaphore, toWake );
+        if( toWake > 0 )
+        {
+            SemaphoreSignal( *m_pGroupNewTaskSemaphore[ group ], toWake );
+        }
     }
 
     // We also wake tasks waiting for completion as they can run tasks
@@ -833,7 +861,7 @@ void TaskScheduler::SplitAndAddTask( uint32_t threadNum_, SubTaskSet subTask_, u
             --numAdded; // we were unable to add the task
             if( numNewTasksSinceNotification > 1 )
             {
-                WakeThreadsForNewTasks();
+                WakeThreadsForNewTasks( INT32_MAX, m_pThreadDataStore[ threadNum_ ].stealGroup.load( std::memory_order_relaxed ) );
             }
             numNewTasksSinceNotification = 0;
             // alter range to run the appropriate fraction
@@ -855,7 +883,26 @@ void TaskScheduler::SplitAndAddTask( uint32_t threadNum_, SubTaskSet subTask_, u
     }
 
     // WakeThreadsForNewTasks also calls WakeThreadsForTaskCompletion() so do not need to do so above
-    WakeThreadsForNewTasks( numAdded );
+    WakeThreadsForNewTasks( numAdded, m_pThreadDataStore[ threadNum_ ].stealGroup.load( std::memory_order_relaxed ) );
+}
+
+void TaskScheduler::SetThreadStealGroup( uint32_t threadNum_, uint32_t group_ )
+{
+    ENKI_ASSERT( threadNum_ < m_NumThreads );
+    ENKI_ASSERT( group_ < gc_MaxStealGroups );
+    m_pThreadDataStore[ threadNum_ ].stealGroup.store( group_, std::memory_order_release );
+    WakeThreadsForNewTasks();
+}
+
+uint32_t TaskScheduler::GetThreadStealGroup( uint32_t threadNum_ ) const
+{
+    ENKI_ASSERT( threadNum_ < m_NumThreads );
+    return m_pThreadDataStore[ threadNum_ ].stealGroup.load( std::memory_order_relaxed );
+}
+
+bool TaskScheduler::IsInStealGroupOf( uint32_t threadNum_, uint32_t otherThreadNum_ ) const
+{
+    return m_pThreadDataStore[ threadNum_ ].stealGroup.load( std::memory_order_relaxed ) == m_pThreadDataStore[ otherThreadNum_ ].stealGroup.load( std::memory_order_relaxed );
 }
 
 TaskSchedulerConfig TaskScheduler::GetConfig() const

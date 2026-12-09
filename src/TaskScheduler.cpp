@@ -731,6 +731,10 @@ void TaskScheduler::WaitForNewTasks( uint32_t threadNum_ )
     {
         SafeCallback( m_Config.profilerCallbacks.waitForNewTaskSuspendStart, threadNum_ );
         SemaphoreWait( *m_pGroupNewTaskSemaphore[ group ] );
+        if( m_pThreadDataStore[threadNum_].stealGroup.load( std::memory_order_acquire ) != group )
+        {
+            WakeThreadsForNewTasks( 1, group );
+        }
         SafeCallback( m_Config.profilerCallbacks.waitForNewTaskSuspendStop, threadNum_ );
     }
 

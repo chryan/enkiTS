@@ -20,6 +20,7 @@
 
 #include <stdint.h>
 #include <atomic>
+#include <thread>
 #include <string.h>
 
 #ifndef ENKI_ASSERT
@@ -72,6 +73,7 @@ namespace enki
     private:
         const static uint32_t           ms_cSize        = ( 1 << cSizeLog2 );
         const static uint32_t           ms_cIndexMask   = ms_cSize - 1;
+        const static uint32_t           ms_cFailedReadsBeforeYield = 64;
         const static uint32_t           FLAG_INVALID    = 0xFFFFFFFF; // 32bit for CAS
         const static uint32_t           FLAG_CAN_WRITE  = 0x00000000; // 32bit for CAS
         const static uint32_t           FLAG_CAN_READ   = 0x11111111; // 32bit for CAS
@@ -106,6 +108,7 @@ namespace enki
         // We get hold of read index for consistency
         // and do first pass starting at read count
         uint32_t readIndexToUse  = readCount;
+        uint32_t failedReads = 0;
         while(true)
         {
 
@@ -133,6 +136,11 @@ namespace enki
                 break;
             }
             ++readIndexToUse;
+            if( ++failedReads >= ms_cFailedReadsBeforeYield )
+            {
+                failedReads = 0;
+                std::this_thread::yield();
+            }
 
             // Update read count
             readCount  = m_ReadCount.load( std::memory_order_relaxed );
